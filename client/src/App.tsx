@@ -17,6 +17,10 @@ export const App: React.FC = () => {
   const [isPaused, setIsPaused] = useState(false);
   const [vadStatus, setVadStatus] = useState<VadStatus | null>(null);
   const [durationSeconds, setDurationSeconds] = useState(0);
+  const [engineMode, setEngineMode] = useState<'native' | 'simulation'>(
+    nativeSpeechRecognizer.isSupported() ? 'native' : 'simulation'
+  );
+  const [engineNotice, setEngineNotice] = useState<string | null>(null);
 
   const audioRecorderRef = useRef<AudioRecorder>(new AudioRecorder());
   const timerRef = useRef<number | null>(null);
@@ -59,29 +63,6 @@ export const App: React.FC = () => {
       });
       setSegments([]);
       setInterimText('');
-
-      // Start on-device Neural Speech Recognition if supported
-      if (nativeSpeechRecognizer.isSupported()) {
-        nativeSpeechRecognizer.start({
-          onInterim: (text) => {
-            setInterimText(text);
-          },
-          onFinal: (text) => {
-            if (!text.trim() || !currentSessionIdRef.current) return;
-            const now = Date.now();
-            const endMs = now - (sessionStartTimeRef.current || now);
-            const startMs = Math.max(0, endMs - 2500);
-            dictationSocket.commitSegment(currentSessionIdRef.current, text, startMs, endMs);
-            setInterimText('');
-          },
-          onError: (err) => {
-            console.warn('[Native Speech Warning]', err);
-          },
-          onEnd: () => {
-            // Handled internally in NativeSpeechRecognizer
-          },
-        });
-      }
     });
 
     const unbindVad = dictationSocket.onVadStatus((status) => {
@@ -89,7 +70,7 @@ export const App: React.FC = () => {
     });
 
     const unbindInterim = dictationSocket.onInterim((payload) => {
-      // In simulation mode, backend emits interim
+      // In simulation mode, backend emits interim hypotheses
       setInterimText(payload.text);
     });
 
@@ -142,25 +123,55 @@ export const App: React.FC = () => {
 
   // Start Dictation
   const handleStartRecording = async () => {
+    setEngineNotice(null);
+    setDurationSeconds(0);
+    setIsRecording(true);
+    setIsPaused(false);
+    setInterimText('');
+    setSegments([]);
+
+    // Start native speech recognition synchronously within user gesture
+    if (engineMode === 'native' && nativeSpeechRecognizer.isSupported()) {
+      nativeSpeechRecognizer.start({
+        onInterim: (text) => {
+          setInterimText(text);
+        },
+        onFinal: (text) => {
+          if (!text.trim()) return;
+          const activeId = currentSessionIdRef.current;
+          if (activeId) {
+            const now = Date.now();
+            const endMs = now - (sessionStartTimeRef.current || now);
+            const startMs = Math.max(0, endMs - 2500);
+            dictationSocket.commitSegment(activeId, text, startMs, endMs);
+            setInterimText('');
+          }
+        },
+        onError: (err) => {
+          console.warn('[Native Speech Recognition Error]', err);
+          setEngineNotice(
+            `Web Speech API notice: "${err}". Automatically falling back to Acoustic Cadence Engine so dictation continues.`
+          );
+          setEngineMode('simulation');
+          dictationSocket.switchMode('simulation');
+        },
+        onEnd: () => {},
+      });
+    }
+
     try {
       await dictationSocket.connect();
-      setDurationSeconds(0);
-      setIsRecording(true);
-      setIsPaused(false);
-      setInterimText('');
-      setSegments([]);
-
-      const mode = nativeSpeechRecognizer.isSupported() ? 'native' : 'simulation';
-      dictationSocket.startSession(undefined, 16000, mode);
+      dictationSocket.startSession(undefined, 16000, engineMode);
 
       // Start capturing 16kHz PCM audio for backend VAD & waveform
       await audioRecorderRef.current.start((pcmChunk) => {
         dictationSocket.sendAudioChunk(pcmChunk);
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to start microphone recording:', err);
       alert('Microphone permission denied or audio device unavailable.');
       setIsRecording(false);
+      nativeSpeechRecognizer.stop();
     }
   };
 
@@ -176,18 +187,25 @@ export const App: React.FC = () => {
     setIsPaused(false);
     dictationSocket.resumeSession(activeSession.id);
 
-    if (nativeSpeechRecognizer.isSupported() && currentSessionIdRef.current) {
+    if (engineMode === 'native' && nativeSpeechRecognizer.isSupported()) {
       nativeSpeechRecognizer.start({
         onInterim: (text) => setInterimText(text),
         onFinal: (text) => {
-          if (!text.trim() || !currentSessionIdRef.current) return;
-          const now = Date.now();
-          const endMs = now - (sessionStartTimeRef.current || now);
-          const startMs = Math.max(0, endMs - 2500);
-          dictationSocket.commitSegment(currentSessionIdRef.current, text, startMs, endMs);
-          setInterimText('');
+          if (!text.trim()) return;
+          const activeId = currentSessionIdRef.current;
+          if (activeId) {
+            const now = Date.now();
+            const endMs = now - (sessionStartTimeRef.current || now);
+            const startMs = Math.max(0, endMs - 2500);
+            dictationSocket.commitSegment(activeId, text, startMs, endMs);
+            setInterimText('');
+          }
         },
-        onError: (err) => console.warn('[Native Speech]', err),
+        onError: (err) => {
+          setEngineNotice(`Web Speech API notice: "${err}". Switched to Acoustic Cadence Engine.`);
+          setEngineMode('simulation');
+          dictationSocket.switchMode('simulation');
+        },
         onEnd: () => {},
       });
     }
@@ -201,6 +219,43 @@ export const App: React.FC = () => {
     currentSessionIdRef.current = null;
     setIsRecording(false);
     setIsPaused(false);
+  };
+
+  const handleToggleEngineMode = (newMode: 'native' | 'simulation') => {
+    setEngineMode(newMode);
+    setEngineNotice(null);
+    if (isRecording) {
+      if (newMode === 'simulation') {
+        nativeSpeechRecognizer.stop();
+        dictationSocket.switchMode('simulation');
+      } else {
+        if (nativeSpeechRecognizer.isSupported()) {
+          nativeSpeechRecognizer.start({
+            onInterim: (text) => setInterimText(text),
+            onFinal: (text) => {
+              if (!text.trim()) return;
+              const activeId = currentSessionIdRef.current;
+              if (activeId) {
+                const now = Date.now();
+                const endMs = now - (sessionStartTimeRef.current || now);
+                const startMs = Math.max(0, endMs - 2500);
+                dictationSocket.commitSegment(activeId, text, startMs, endMs);
+                setInterimText('');
+              }
+            },
+            onError: (err) => {
+              setEngineNotice(`Web Speech API notice: "${err}". Switched to Acoustic Cadence Engine.`);
+              setEngineMode('simulation');
+              dictationSocket.switchMode('simulation');
+            },
+            onEnd: () => {},
+          });
+          dictationSocket.switchMode('native');
+        } else {
+          setEngineNotice('Web Speech API is not supported in this browser.');
+        }
+      }
+    }
   };
 
   const handleSelectSession = async (id: string) => {
@@ -261,6 +316,10 @@ export const App: React.FC = () => {
           interimText={interimText}
           isRecording={isRecording}
           isPaused={isPaused}
+          engineMode={engineMode}
+          engineNotice={engineNotice}
+          onToggleEngineMode={handleToggleEngineMode}
+          onClearNotice={() => setEngineNotice(null)}
           onStartRecording={handleStartRecording}
           onPauseRecording={handlePauseRecording}
           onResumeRecording={handleResumeRecording}

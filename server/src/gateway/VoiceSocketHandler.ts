@@ -19,6 +19,7 @@ interface ActiveStreamSession {
 
 export function setupVoiceSocketHandler(wss: WebSocketServer): void {
   wss.on('connection', (ws: WebSocket) => {
+    console.log('[Voice Gateway] New client connected.');
     let session: ActiveStreamSession | null = null;
 
     ws.on('message', async (data: Buffer | string, isBinary: boolean) => {
@@ -196,6 +197,14 @@ async function handleControlMessage(
           sessionTitle: updatedTitle,
         },
       });
+      break;
+    }
+
+    case 'SWITCH_MODE': {
+      const session = getSession();
+      if (!session) return;
+      session.mode = msg.payload.mode;
+      console.log(`[Voice Gateway] Session ${session.sessionId} dynamically switched mode to: ${session.mode}`);
       break;
     }
 

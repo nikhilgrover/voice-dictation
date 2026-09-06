@@ -9,7 +9,8 @@ export type ClientControlMessageType =
   | 'PAUSE_SESSION'
   | 'RESUME_SESSION'
   | 'STOP_SESSION'
-  | 'COMMIT_SEGMENT';
+  | 'COMMIT_SEGMENT'
+  | 'SWITCH_MODE';
 
 export interface StartSessionMessage {
   type: 'START_SESSION';
@@ -52,12 +53,20 @@ export interface CommitSegmentMessage {
   };
 }
 
+export interface SwitchModeMessage {
+  type: 'SWITCH_MODE';
+  payload: {
+    mode: 'native' | 'simulation';
+  };
+}
+
 export type ClientControlMessage =
   | StartSessionMessage
   | PauseSessionMessage
   | ResumeSessionMessage
   | StopSessionMessage
-  | CommitSegmentMessage;
+  | CommitSegmentMessage
+  | SwitchModeMessage;
 
 // ============================
 // Server -> Client Protocol

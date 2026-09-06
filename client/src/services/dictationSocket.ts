@@ -119,6 +119,13 @@ export class DictationSocket {
     });
   }
 
+  public switchMode(mode: 'native' | 'simulation'): void {
+    this.sendJson({
+      type: 'SWITCH_MODE',
+      payload: { mode },
+    });
+  }
+
   public sendAudioChunk(chunk: ArrayBuffer): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(chunk);

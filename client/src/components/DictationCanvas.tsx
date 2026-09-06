@@ -1,7 +1,7 @@
 import React, { useRef, useEffect } from 'react';
 import type { DictationSession, TranscriptSegment } from '../types';
 import { WaveformVisualizer } from './WaveformVisualizer';
-import { Copy, Download, FileText, Mic, Pause, Play, Square } from 'lucide-react';
+import { AlertCircle, Copy, Cpu, Download, FileText, Mic, Pause, Play, Sparkles, Square, X } from 'lucide-react';
 
 interface DictationCanvasProps {
   session: DictationSession | null;
@@ -9,6 +9,10 @@ interface DictationCanvasProps {
   interimText: string;
   isRecording: boolean;
   isPaused: boolean;
+  engineMode: 'native' | 'simulation';
+  engineNotice: string | null;
+  onToggleEngineMode: (mode: 'native' | 'simulation') => void;
+  onClearNotice: () => void;
   onStartRecording: () => void;
   onPauseRecording: () => void;
   onResumeRecording: () => void;
@@ -23,6 +27,10 @@ export const DictationCanvas: React.FC<DictationCanvasProps> = ({
   interimText,
   isRecording,
   isPaused,
+  engineMode,
+  engineNotice,
+  onToggleEngineMode,
+  onClearNotice,
   onStartRecording,
   onPauseRecording,
   onResumeRecording,
@@ -149,9 +157,63 @@ export const DictationCanvas: React.FC<DictationCanvasProps> = ({
           )}
 
           {/* Real-time Waveform Canvas */}
-          <div style={{ width: '220px', marginLeft: '0.5rem' }}>
+          <div style={{ width: '200px', marginLeft: '0.5rem' }}>
             <WaveformVisualizer isRecording={isRecording && !isPaused} getFrequencyData={getFrequencyData} />
           </div>
+        </div>
+
+        {/* Middle: Engine Mode Switcher */}
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          backgroundColor: 'var(--bg-primary)',
+          borderRadius: '8px',
+          padding: '2px',
+          border: '1px solid var(--border-color)',
+        }}>
+          <button
+            onClick={() => onToggleEngineMode('native')}
+            title="Uses on-device/browser Web Speech API for real-time speech recognition"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.35rem',
+              padding: '0.35rem 0.7rem',
+              borderRadius: '6px',
+              fontSize: '0.78rem',
+              fontWeight: 500,
+              backgroundColor: engineMode === 'native' ? 'var(--bg-tertiary)' : 'transparent',
+              color: engineMode === 'native' ? '#38bdf8' : 'var(--text-muted)',
+              border: engineMode === 'native' ? '1px solid var(--border-color)' : '1px solid transparent',
+              cursor: 'pointer',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <Sparkles size={13} />
+            <span>Browser Speech</span>
+          </button>
+
+          <button
+            onClick={() => onToggleEngineMode('simulation')}
+            title="Uses server-side VAD and acoustic cadence streaming (reliable fallback across all browsers)"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.35rem',
+              padding: '0.35rem 0.7rem',
+              borderRadius: '6px',
+              fontSize: '0.78rem',
+              fontWeight: 500,
+              backgroundColor: engineMode === 'simulation' ? 'var(--bg-tertiary)' : 'transparent',
+              color: engineMode === 'simulation' ? '#f59e0b' : 'var(--text-muted)',
+              border: engineMode === 'simulation' ? '1px solid var(--border-color)' : '1px solid transparent',
+              cursor: 'pointer',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <Cpu size={13} />
+            <span>Acoustic Cadence</span>
+          </button>
         </div>
 
         {/* Right: Export & Copy Actions */}
@@ -227,6 +289,41 @@ export const DictationCanvas: React.FC<DictationCanvasProps> = ({
         width: '100%',
         margin: '0 auto',
       }}>
+        {/* Engine Notice Banner */}
+        {Boolean(engineNotice) && (
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            padding: '0.75rem 1rem',
+            backgroundColor: 'rgba(245, 158, 11, 0.12)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            borderRadius: '8px',
+            marginBottom: '1.5rem',
+            color: '#fbbf24',
+            fontSize: '0.85rem',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+              <AlertCircle size={18} style={{ flexShrink: 0, color: '#f59e0b' }} />
+              <span>{engineNotice}</span>
+            </div>
+            <button
+              onClick={onClearNotice}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#fbbf24',
+                cursor: 'pointer',
+                padding: '2px',
+                display: 'flex',
+                alignItems: 'center',
+              }}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
         {/* Document Title Header */}
         <div style={{ marginBottom: '2rem' }}>
           <h2 style={{
@@ -257,7 +354,9 @@ export const DictationCanvas: React.FC<DictationCanvasProps> = ({
               textAlign: 'center',
             }}>
               {isRecording
-                ? 'Speak into your microphone... audio is streaming in real-time.'
+                ? engineMode === 'native'
+                  ? 'Listening via Browser Speech API... speak into your microphone.'
+                  : 'Acoustic Cadence active... speak into your microphone; text generates dynamically from voice energy.'
                 : 'Click "Start Dictation" above and speak into your microphone.'}
             </div>
           )}
@@ -315,7 +414,7 @@ export const DictationCanvas: React.FC<DictationCanvasProps> = ({
           <span>{totalWords} total words</span>
         </div>
         <div>
-          <span>Streaming: 16-bit 16kHz PCM</span>
+          <span>Engine: {engineMode === 'native' ? 'Browser Neural (Web Speech API)' : 'Acoustic Cadence (Server VAD)'}</span>
           <span style={{ margin: '0 0.5rem' }}>•</span>
           <span>Dual-Layer ASR Stabilization</span>
         </div>
