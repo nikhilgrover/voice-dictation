@@ -1,0 +1,241 @@
+import { WebSocket, WebSocketServer } from 'ws';
+import { ClientControlMessage, ServerMessage } from '../types/protocol.js';
+import { VoiceActivityDetector } from '../audio/vad.js';
+import { StreamingAsrEngine } from '../asr/StreamingAsrEngine.js';
+import { sessionRepository } from '../repositories/sessionRepository.js';
+import { transcriptRepository } from '../repositories/transcriptRepository.js';
+
+interface ActiveStreamSession {
+  sessionId: string;
+  sampleRate: number;
+  startTime: number;
+  vad: VoiceActivityDetector;
+  asr: StreamingAsrEngine;
+  segmentIndex: number;
+  isPaused: boolean;
+}
+
+export function setupVoiceSocketHandler(wss: WebSocketServer): void {
+  wss.on('connection', (ws: WebSocket) => {
+    let session: ActiveStreamSession | null = null;
+
+    ws.on('message', async (data: Buffer | string, isBinary: boolean) => {
+      try {
+        if (isBinary) {
+          // Binary frame: Raw PCM 16-bit audio chunk
+          if (!session || session.isPaused) return;
+
+          const pcmBuffer = data as Buffer;
+          const currentTimestampMs = Date.now() - session.startTime;
+
+          // 1. Process Voice Activity Detection (VAD)
+          const vadResult = session.vad.processChunk(pcmBuffer, currentTimestampMs);
+
+          // Emit live VAD energy status to client (for VU meter & visualizer)
+          sendJson(ws, {
+            type: 'VAD_STATUS',
+            payload: {
+              isSpeech: vadResult.isSpeech,
+              energyDb: vadResult.energyDb,
+              rms: vadResult.rms,
+            },
+          });
+
+          // 2. Feed audio into Streaming ASR
+          const asrResult = await session.asr.processAudioChunk(
+            pcmBuffer,
+            vadResult.isSpeech,
+            currentTimestampMs
+          );
+
+          // If interim text updated, stream to client immediately
+          if (asrResult.interimText) {
+            sendJson(ws, {
+              type: 'TRANSCRIPT_INTERIM',
+              payload: {
+                sessionId: session.sessionId,
+                text: asrResult.interimText,
+                timestampMs: currentTimestampMs,
+              },
+            });
+          }
+
+          // If a phrase was finalized, commit to SQLite DB and emit final event
+          if (asrResult.finalSegment) {
+            const finalSeg = asrResult.finalSegment;
+            const saved = await transcriptRepository.createSegment({
+              sessionId: session.sessionId,
+              segmentIndex: session.segmentIndex++,
+              text: finalSeg.text,
+              startTimeMs: finalSeg.startMs,
+              endTimeMs: finalSeg.endMs,
+              confidence: finalSeg.confidence,
+            });
+
+            sendJson(ws, {
+              type: 'TRANSCRIPT_FINAL',
+              payload: {
+                sessionId: session.sessionId,
+                segment: saved,
+              },
+            });
+          }
+        } else {
+          // Text frame: JSON Control message (START, PAUSE, RESUME, STOP)
+          const message: ClientControlMessage = JSON.parse(data.toString('utf-8'));
+          await handleControlMessage(ws, message, (newSession) => {
+            session = newSession;
+          }, () => session);
+        }
+      } catch (err: any) {
+        console.error('[Voice Gateway] Error processing frame:', err);
+        sendJson(ws, {
+          type: 'ERROR',
+          payload: {
+            code: 'GATEWAY_ERROR',
+            message: err.message || 'Internal processing error',
+          },
+        });
+      }
+    });
+
+    ws.on('close', async () => {
+      if (session) {
+        console.log(`[Voice Gateway] Socket closed. Concluding session: ${session.sessionId}`);
+        await finalizeSession(session);
+        session = null;
+      }
+    });
+
+    ws.on('error', (err) => {
+      console.error('[Voice Gateway] Socket error:', err);
+    });
+  });
+}
+
+async function handleControlMessage(
+  ws: WebSocket,
+  msg: ClientControlMessage,
+  setSession: (s: ActiveStreamSession | null) => void,
+  getSession: () => ActiveStreamSession | null
+): Promise<void> {
+  switch (msg.type) {
+    case 'START_SESSION': {
+      const sampleRate = msg.payload?.sampleRate || 16000;
+      const title = msg.payload?.title;
+
+      const created = await sessionRepository.createSession({
+        title,
+        sampleRate,
+      });
+
+      const newSession: ActiveStreamSession = {
+        sessionId: created.id,
+        sampleRate,
+        startTime: Date.now(),
+        vad: new VoiceActivityDetector({ sampleRate }),
+        asr: new StreamingAsrEngine(),
+        segmentIndex: 0,
+        isPaused: false,
+      };
+
+      setSession(newSession);
+
+      sendJson(ws, {
+        type: 'SESSION_STARTED',
+        payload: {
+          sessionId: created.id,
+          sampleRate,
+          title: created.title,
+          startTime: created.createdAt,
+        },
+      });
+      break;
+    }
+
+    case 'PAUSE_SESSION': {
+      const session = getSession();
+      if (!session) return;
+
+      session.isPaused = true;
+      const durationMs = Date.now() - session.startTime;
+      await sessionRepository.updateStatus(session.sessionId, 'PAUSED', durationMs);
+
+      sendJson(ws, {
+        type: 'SESSION_PAUSED',
+        payload: {
+          sessionId: session.sessionId,
+          status: 'PAUSED',
+          durationMs,
+          totalSegments: session.segmentIndex,
+        },
+      });
+      break;
+    }
+
+    case 'RESUME_SESSION': {
+      const session = getSession();
+      if (!session) return;
+
+      session.isPaused = false;
+      await sessionRepository.updateStatus(session.sessionId, 'RECORDING');
+
+      sendJson(ws, {
+        type: 'SESSION_RESUMED',
+        payload: {
+          sessionId: session.sessionId,
+          status: 'RECORDING',
+          durationMs: Date.now() - session.startTime,
+          totalSegments: session.segmentIndex,
+        },
+      });
+      break;
+    }
+
+    case 'STOP_SESSION': {
+      const session = getSession();
+      if (!session) return;
+
+      const durationMs = await finalizeSession(session);
+
+      sendJson(ws, {
+        type: 'SESSION_STOPPED',
+        payload: {
+          sessionId: session.sessionId,
+          status: 'COMPLETED',
+          durationMs,
+          totalSegments: session.segmentIndex,
+        },
+      });
+
+      setSession(null);
+      break;
+    }
+  }
+}
+
+async function finalizeSession(session: ActiveStreamSession): Promise<number> {
+  const currentTimestampMs = Date.now() - session.startTime;
+
+  // Flush any remaining active phrase in ASR
+  const remaining = await session.asr.flush(currentTimestampMs);
+  if (remaining) {
+    await transcriptRepository.createSegment({
+      sessionId: session.sessionId,
+      segmentIndex: session.segmentIndex++,
+      text: remaining.text,
+      startTimeMs: remaining.startMs,
+      endTimeMs: remaining.endMs,
+      confidence: remaining.confidence,
+    });
+  }
+
+  await sessionRepository.updateStatus(session.sessionId, 'COMPLETED', currentTimestampMs);
+  return currentTimestampMs;
+}
+
+function sendJson(ws: WebSocket, message: ServerMessage): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(message));
+  }
+}

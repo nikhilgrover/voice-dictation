@@ -1,0 +1,217 @@
+import React, { useState, useEffect, useRef } from 'react';
+import type { DictationSession, TranscriptSegment, VadStatus } from './types';
+import { api } from './services/api';
+import { dictationSocket } from './services/dictationSocket';
+import { AudioRecorder } from './audio/audioRecorder';
+import { Header } from './components/Header';
+import { SessionSidebar } from './components/SessionSidebar';
+import { DictationCanvas } from './components/DictationCanvas';
+
+export const App: React.FC = () => {
+  const [sessions, setSessions] = useState<DictationSession[]>([]);
+  const [activeSession, setActiveSession] = useState<DictationSession | null>(null);
+  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [interimText, setInterimText] = useState<string>('');
+  const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [vadStatus, setVadStatus] = useState<VadStatus | null>(null);
+  const [durationSeconds, setDurationSeconds] = useState(0);
+
+  const audioRecorderRef = useRef<AudioRecorder>(new AudioRecorder());
+  const timerRef = useRef<number | null>(null);
+
+  // 1. Initial Load: Fetch past sessions
+  const refreshSessions = async () => {
+    try {
+      const list = await api.listSessions();
+      setSessions(list);
+      if (list.length > 0 && !activeSession && !isRecording) {
+        const full = await api.getSession(list[0].id);
+        setActiveSession(full);
+        setSegments(full.segments || []);
+      }
+    } catch (e) {
+      console.error('Failed to load sessions:', e);
+    }
+  };
+
+  useEffect(() => {
+    refreshSessions();
+  }, []);
+
+  // 2. Setup WebSocket Listeners
+  useEffect(() => {
+    const unbindStarted = dictationSocket.onSessionStarted((payload) => {
+      setActiveSession({
+        id: payload.sessionId,
+        title: payload.title,
+        sampleRate: payload.sampleRate,
+        status: 'RECORDING',
+        durationMs: 0,
+        createdAt: payload.startTime,
+        updatedAt: payload.startTime,
+      });
+      setSegments([]);
+      setInterimText('');
+    });
+
+    const unbindVad = dictationSocket.onVadStatus((status) => {
+      setVadStatus(status);
+    });
+
+    const unbindInterim = dictationSocket.onInterim((payload) => {
+      setInterimText(payload.text);
+    });
+
+    const unbindFinal = dictationSocket.onFinal((payload) => {
+      setSegments((prev) => [...prev, payload.segment]);
+      setInterimText(''); // Clear interim hypothesis once stabilized
+    });
+
+    const unbindState = dictationSocket.onSessionState((payload) => {
+      if (payload.status === 'COMPLETED') {
+        setIsRecording(false);
+        setIsPaused(false);
+        setInterimText('');
+        refreshSessions();
+      }
+    });
+
+    return () => {
+      unbindStarted();
+      unbindVad();
+      unbindInterim();
+      unbindFinal();
+      unbindState();
+      dictationSocket.disconnect();
+    };
+  }, []);
+
+  // Duration Timer
+  useEffect(() => {
+    if (isRecording && !isPaused) {
+      timerRef.current = window.setInterval(() => {
+        setDurationSeconds((s) => s + 1);
+      }, 1000);
+    } else {
+      if (timerRef.current) clearInterval(timerRef.current);
+    }
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [isRecording, isPaused]);
+
+  // Start Dictation
+  const handleStartRecording = async () => {
+    try {
+      await dictationSocket.connect();
+      setDurationSeconds(0);
+      setIsRecording(true);
+      setIsPaused(false);
+      setInterimText('');
+      setSegments([]);
+
+      dictationSocket.startSession();
+
+      // Start capturing 16kHz PCM audio
+      await audioRecorderRef.current.start((pcmChunk) => {
+        dictationSocket.sendAudioChunk(pcmChunk);
+      });
+    } catch (err) {
+      console.error('Failed to start microphone recording:', err);
+      alert('Microphone permission denied or audio device unavailable.');
+      setIsRecording(false);
+    }
+  };
+
+  const handlePauseRecording = () => {
+    if (!activeSession) return;
+    setIsPaused(true);
+    dictationSocket.pauseSession(activeSession.id);
+  };
+
+  const handleResumeRecording = () => {
+    if (!activeSession) return;
+    setIsPaused(false);
+    dictationSocket.resumeSession(activeSession.id);
+  };
+
+  const handleStopRecording = () => {
+    if (!activeSession) return;
+    audioRecorderRef.current.stop();
+    dictationSocket.stopSession(activeSession.id);
+    setIsRecording(false);
+    setIsPaused(false);
+  };
+
+  const handleSelectSession = async (id: string) => {
+    try {
+      const full = await api.getSession(id);
+      setActiveSession(full);
+      setSegments(full.segments || []);
+      setInterimText('');
+    } catch (e) {
+      console.error('Failed to load session:', e);
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    await api.deleteSession(id);
+    if (activeSession?.id === id) {
+      setActiveSession(null);
+      setSegments([]);
+    }
+    refreshSessions();
+  };
+
+  const handleNewSession = () => {
+    setActiveSession(null);
+    setSegments([]);
+    setInterimText('');
+    setDurationSeconds(0);
+  };
+
+  const handleExport = (format: 'markdown' | 'txt') => {
+    if (!activeSession) return;
+    const url = api.getExportUrl(activeSession.id, format);
+    window.open(url, '_blank');
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' }}>
+      <Header
+        isRecording={isRecording}
+        isPaused={isPaused}
+        vadStatus={vadStatus}
+        durationSeconds={durationSeconds}
+        onNewSession={handleNewSession}
+      />
+
+      <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
+        <SessionSidebar
+          sessions={sessions}
+          activeSessionId={activeSession?.id || null}
+          onSelectSession={handleSelectSession}
+          onDeleteSession={handleDeleteSession}
+          isRecording={isRecording}
+        />
+
+        <DictationCanvas
+          session={activeSession}
+          segments={segments}
+          interimText={interimText}
+          isRecording={isRecording}
+          isPaused={isPaused}
+          onStartRecording={handleStartRecording}
+          onPauseRecording={handlePauseRecording}
+          onResumeRecording={handleResumeRecording}
+          onStopRecording={handleStopRecording}
+          onExport={handleExport}
+          getFrequencyData={() => audioRecorderRef.current.getFrequencyData()}
+        />
+      </div>
+    </div>
+  );
+};
+
+export default App;

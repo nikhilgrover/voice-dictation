@@ -1,0 +1,12 @@
+{
+  "name": "pulsevoice",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time Voice Dictation and Speech-to-Text streaming system with System Design architecture",
+  "scripts": {
+    "server": "npm --prefix server run dev",
+    "client": "npm --prefix client run dev",
+    "test:e2e": "npm --prefix server run test:e2e",
+    "build": "npm --prefix server run build && npm --prefix client run build"
+  }
+}
