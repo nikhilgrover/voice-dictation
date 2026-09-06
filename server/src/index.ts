@@ -5,6 +5,8 @@ import { WebSocketServer } from 'ws';
 import { initDatabase } from './db/database.js';
 import { sessionRoutes } from './routes/sessionRoutes.js';
 import { setupVoiceSocketHandler } from './gateway/VoiceSocketHandler.js';
+import { metricsService } from './services/metricsService.js';
+import { redisService } from './services/redisService.js';
 
 const PORT = parseInt(process.env.PORT || '4001', 10);
 
@@ -19,7 +21,21 @@ async function bootstrap() {
 
   // Health check
   app.get('/health', (req, res) => {
-    res.json({ status: 'ok', service: 'voice-dictation-gateway', timestamp: new Date().toISOString() });
+    res.json({
+      status: 'ok',
+      service: 'voice-dictation-gateway',
+      redis: redisService.isAvailable() ? 'connected' : 'standalone',
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  // Telemetry & Metrics endpoint
+  app.get('/api/metrics', (req, res) => {
+    res.json({
+      metrics: metricsService.getSnapshot(),
+      redisConnected: redisService.isAvailable(),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // REST API Routes
@@ -44,8 +60,9 @@ async function bootstrap() {
     console.log(`=======================================================`);
   });
 
-  const shutdown = () => {
+  const shutdown = async () => {
     console.log('\n[Shutdown] Terminating voice server gracefully...');
+    await redisService.disconnect();
     wss.close(() => {
       server.close(() => {
         console.log('[Shutdown] All connections closed. Exiting.');

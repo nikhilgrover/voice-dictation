@@ -12,6 +12,7 @@
     "better-sqlite3": "^13.0.3",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "ioredis": "^6.0.0",
     "kysely": "^0.27.6",
     "uuid": "^11.1.0",
     "ws": "^8.18.3"
@@ -20,6 +21,7 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.0",
+    "@types/ioredis": "^4.28.10",
     "@types/node": "^24.13.3",
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.18.1",

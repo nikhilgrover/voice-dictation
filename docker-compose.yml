@@ -1,0 +1,65 @@
+services:
+  # Distributed Cache, Pub/Sub Event Bus & Audio Stream Ingestion
+  voice-redis:
+    image: redis:7-alpine
+    container_name: pulsevoice-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60 1", "--loglevel", "warning"]
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - voice-redis-data:/data
+    networks:
+      - voice-network
+
+  # Voice Gateway Server: Binary Audio Chunker, VAD, SQLite WAL & Redis Orchestration
+  voice-server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: pulsevoice-server
+    restart: unless-stopped
+    ports:
+      - "4001:4001"
+    environment:
+      - NODE_ENV=production
+      - PORT=4001
+      - REDIS_URL=redis://voice-redis:6379
+    volumes:
+      - voice-sqlite-data:/app/data
+    depends_on:
+      voice-redis:
+        condition: service_healthy
+    networks:
+      - voice-network
+
+  # Edge Reverse Proxy (Nginx) & Static Frontend SPA
+  voice-client:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+    container_name: pulsevoice-client
+    restart: unless-stopped
+    ports:
+      - "3001:80"
+    depends_on:
+      - voice-server
+    networks:
+      - voice-network
+
+volumes:
+  # Preserves SQLite database & WAL journal across container restarts
+  voice-sqlite-data:
+    driver: local
+  # Preserves Redis state & audio stream segments
+  voice-redis-data:
+    driver: local
+
+networks:
+  voice-network:
+    driver: bridge

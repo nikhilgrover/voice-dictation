@@ -1,85 +1,189 @@
-# System Design Blueprint: Real-Time Voice Dictation & Streaming ASR
+# System Design Blueprint: Real-Time Voice Dictation & Distributed Streaming ASR
 
-## 1. Requirements & System Constraints
-
-### Functional Requirements
-- **Continuous Audio Streaming**: Stream live microphone audio from client to backend with minimal overhead.
-- **Dual-Layer Real-Time Transcription**:
-  - **Interim (Partial) Hypotheses**: Display unstable transcription in real time ($< 250\text{ ms}$) as words are being spoken.
-  - **Final (Committed) Transcripts**: Commit punctuated, high-confidence sentence segments with start and end timestamps once pauses are detected.
-- **Voice Activity Detection (VAD)**: Real-time calculation of audio energy / speech activity to filter out background silence and delineate sentence boundaries.
-- **Audio Waveform Visualization**: Real-time frequency / volume meter for immediate user feedback.
-- **Session History & Export**: Store dictation sessions and segment timelines; export transcripts to Markdown or clean text.
-
-### Non-Functional Requirements & Latency Budget
-- **Latency Budget ($< 300\text{ ms}$ target)**:
-  - Client capture & chunking: $\approx 100\text{ ms}$
-  - Network transit (WebSocket): $\approx 40\text{ ms}$
-  - Audio decoding & VAD: $\approx 10\text{ ms}$
-  - Streaming ASR inference: $\approx 100\text{ ms}$
-  - Downstream JSON delivery: $\approx 40\text{ ms}$
-  - **Total**: $\approx 290\text{ ms}$ (feels instantaneous to human perception).
-- **Audio Fidelity vs. Bandwidth**:
-  - $16\text{ kHz}, 16\text{-bit single-channel (mono) PCM}$:
-    $$\text{Data Rate} = 16,000 \text{ samples/sec} \times 2 \text{ bytes/sample} = 32\text{ KB/sec} = 256\text{ kbps}$$
-    Compact enough for standard broadband/cellular, uncompressed to eliminate codec latency.
-- **Fault Tolerance**: Client buffering during network reconnects; automatic stream recovery.
+> **Role Level**: Senior to Staff Software Engineer / Tech Lead  
+> **Domain**: Real-Time Audio Streaming, Speech-to-Text (STT), Voice Activity Detection (VAD), Distributed Systems, and Low-Latency Event Processing  
+> **Benchmark Systems**: Google Docs Voice Typing, Google Meet Live Captions, Meta Voice Assistant, OpenAI Whisper Streaming Fleet, Otter.ai  
 
 ---
 
-## 2. Audio Streaming Protocol & Envelope Design
+## 1. Executive Summary & Architecture Overview
 
-### Transport Protocol
-We use **WebSockets** for client-gateway streaming:
-- **Binary Frames**: Upstream raw PCM audio chunks ($100\text{ ms} = 3,200\text{ bytes}$).
-- **Text Frames**: Downstream JSON protocol envelopes for transcription events and control signals.
+Real-time voice dictation is an **asymmetric, distributed streaming system**. Unlike conventional request-response REST services, voice streaming demands continuous, bi-directional, sub-300ms latency pipelines under strict bandwidth and CPU constraints.
+
+The system is decoupled into four decoupled tiers:
+1. **Edge Client Tier**: Captures 16kHz mono PCM audio via Web Audio API, downsampling 32-bit float to 16-bit signed integer, and utilizes synchronous on-device Neural Speech Recognition with seamless fallback.
+2. **Edge Reverse Proxy & Gateway Tier (Nginx + WebSocket Pods)**: Accepts binary audio streams, terminates TLS, enforces backpressure via Bounded Ring Buffers, and performs real-time Voice Activity Detection (RMS dBFS + ZCR).
+3. **Distributed Event & Audio Stream Broker (Redis)**: Decouples IO-bound WebSocket gateways from heavy GPU inference workers via **Redis Streams (`voice:audio:{sessionId}`)** and **Redis Pub/Sub (`voice:events:{sessionId}`)**.
+4. **Persistence & Storage Tier**: High-throughput SQLite with Write-Ahead Logging (WAL) and Kysely ORM (or distributed PostgreSQL), with cold audio blobs archived to object storage (S3/GCS).
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant Browser as Client (Web Audio API)
-    participant Gateway as Voice Gateway (Node.js)
-    participant VAD as VAD & Audio Buffer
-    participant ASR as Streaming ASR Engine
-    participant DB as SQLite / Kysely
-
-    User->>Browser: Clicks "Start Dictation"
-    Browser->>Gateway: WS Text: START_SESSION { sampleRate: 16000 }
-    Gateway->>DB: Create Session [Status: RECORDING]
-    Gateway-->>Browser: WS Text: SESSION_STARTED { sessionId }
-
-    loop Audio Stream (Every 100ms)
-        Browser->>Gateway: WS Binary: [PCM Int16 Array (3200 bytes)]
-        Gateway->>VAD: Compute RMS Energy & Speech Activity
-        Gateway-->>Browser: WS Text: VAD_STATUS { isSpeech: true, energyDb: -18.4 }
-        
-        alt Speech Detected
-            Gateway->>ASR: Feed chunk to sliding window buffer
-            ASR-->>Gateway: Partial hypothesis
-            Gateway-->>Browser: WS Text: TRANSCRIPT_INTERIM { text: "I want to design" }
-        else Silence Timeout Detected (>700ms pause)
-            ASR-->>Gateway: Finalized sentence with punctuation
-            Gateway->>DB: Persist Segment [is_final: true, timestamps]
-            Gateway-->>Browser: WS Text: TRANSCRIPT_FINAL { segmentId, text: "I want to design.", startMs, endMs }
-        end
+flowchart TD
+    subgraph ClientTier["1. Edge Client Tier (Browser / Mobile)"]
+        Mic["Microphone Input"]
+        Downsampler["Web Audio API Downsampler\n(16kHz 16-bit Mono PCM)"]
+        BrowserSTT["Edge Neural Recognizer\n(Web Speech API / Apple Neural Engine)"]
+        Mic --> Downsampler
+        Mic --> BrowserSTT
     end
 
-    User->>Browser: Clicks "Stop Dictation"
-    Browser->>Gateway: WS Text: STOP_SESSION
-    Gateway->>DB: Update Session [Status: COMPLETED, durationMs]
-    Gateway-->>Browser: WS Text: SESSION_STOPPED { totalSegments, durationMs }
+    subgraph EdgeProxy["2. Ingress & Edge Gateway (Nginx Reverse Proxy)"]
+        Nginx["Nginx Edge Proxy (Port 3001)\n- Upgrade: WebSocket\n- proxy_read_timeout: 86400s\n- Gzip & HTTP Caching"]
+    end
+
+    subgraph GatewayTier["3. Voice Gateway Cluster (Node.js / Port 4001)"]
+        RingBuffer["Bounded Audio Ring Buffer\n(Leaky Bucket / Backpressure Drop)"]
+        VAD["Voice Activity Detector (VAD)\n(RMS dBFS & Zero-Crossing Rate)"]
+        FSM["Session Finite State Machine\n(Interim vs Final Stabilization)"]
+    end
+
+    subgraph MessageBus["4. Distributed Pub/Sub & Streaming Broker (Redis 7)"]
+        RedisStream["Redis Streams (XADD)\nkey: voice:audio:{sessionId}"]
+        RedisPubSub["Redis Pub/Sub\nchannel: voice:events:{sessionId}"]
+        RedisCache["Distributed Session Meta\nkey: voice:session:{sessionId}:meta"]
+    end
+
+    subgraph InferencePool["5. Distributed GPU Inference Fleet (Whisper / Conformer)"]
+        Worker1["ASR GPU Worker 1"]
+        Worker2["ASR GPU Worker 2"]
+    end
+
+    subgraph StorageTier["6. Durable Storage Tier"]
+        DB[(SQLite WAL / PostgreSQL\nSessions & Transcript Segments)]
+        S3[("Object Storage (S3 / MinIO)\nArchived Audio WAV")]
+    end
+
+    Downsampler -->|Binary 16kHz PCM Chunks| Nginx
+    BrowserSTT -->|JSON Commit Segments| Nginx
+    Nginx -->|WebSocket Connection| RingBuffer
+    RingBuffer --> VAD
+    VAD --> FSM
+    FSM --> DB
+    FSM --> RedisPubSub
+    RingBuffer --> RedisStream
+    FSM --> RedisCache
+    RedisStream --> Worker1
+    RedisStream --> Worker2
+    Worker1 -.->|Finalized Hypothesis| DB
 ```
 
 ---
 
-## 3. Database Schema Design (Kysely + SQLite WAL)
+## 2. Capacity Planning & Latency Budget (Staff Level Estimation)
+
+### 2.1 Bandwidth & Throughput Calculation
+- **Sample Rate**: $16,000 \text{ Hz}$ ($16\text{ kHz}$)
+- **Bit Depth**: $16\text{-bit signed integer}$ ($2\text{ bytes per sample}$)
+- **Channels**: $1\text{ (Mono)}$
+- **Chunk Window**: $100\text{ ms}$ ($1,600\text{ samples}$ per chunk)
+- **Bytes per Chunk**:
+  $$\text{Chunk Size} = 1,600 \text{ samples} \times 2 \text{ bytes} = 3,200 \text{ bytes} \approx 3.125 \text{ KB}$$
+- **Ingestion Bitrate per Active Speaker**:
+  $$\text{Bitrate} = 16,000 \times 2 \times 8 = 256 \text{ kbps} = 32 \text{ KB/sec}$$
+- **Cluster Scale ($100,000$ concurrent dictation sessions)**:
+  $$\text{Network Ingress} = 100,000 \times 32 \text{ KB/s} = 3.2 \text{ GB/sec} \approx 25.6 \text{ Gbps}$$
+  *Trade-off insight*: At $25.6\text{ Gbps}$, standard 100GbE network interfaces on AWS/GCP (e.g. `c6in.32xlarge`) can handle $\approx 30,000\text{--}40,000$ concurrent streams per 100GbE gateway node.
+
+### 2.2 Latency Budget Breakdown ($< 300\text{ ms}$ Target)
+To feel like instantaneous "live" typing, end-to-end latency from spoken utterance to screen display must remain below $300\text{ ms}$:
+
+| Pipeline Stage | Target Latency | Staff-Level Optimization Technique |
+| :--- | :--- | :--- |
+| **Microphone Capture & Downsampling** | $100\text{ ms}$ | Native Web Audio `AudioContext({ sampleRate: 16000 })` with $2048\text{-sample}$ script processor chunks. |
+| **Network Uplink (Client $\to$ Gateway)** | $35\text{ ms}$ | Raw binary WebSocket frames over TCP (avoiding JSON base64 serialization overhead). |
+| **VAD & Energy Calculation** | $5\text{ ms}$ | Single-pass SIMD RMS calculation ($O(N)$) without floating-point allocations. |
+| **Sliding Window Inference / Stabilizer** | $80\text{ ms}$ | Dual-layer interim hypothesis emission; cached phoneme prefix tree. |
+| **Downstream Broadcast (Gateway $\to$ Client)** | $35\text{ ms}$ | Low-overhead JSON delta frames over established WebSocket. |
+| **Client Render & DOM Paint** | $15\text{ ms}$ | Virtualized transcript container with pure text node mutations. |
+| **Total End-to-End Latency** | $\approx 270\text{ ms}$ | **Well below the $300\text{ ms}$ conversational human threshold.** |
+
+---
+
+## 3. Mathematical Foundations: Voice Activity Detection (VAD)
+
+Running full neural inference (Whisper/Conformer) over continuous audio streams consumes massive GPU compute. In typical dictation, **$40\%\text{--}60\%$ of an audio stream consists of silence, breathing, or background noise**. VAD acts as an ultra-fast, zero-GPU gatekeeper.
+
+### 3.1 Root-Mean-Square (RMS) Energy & Decibels Full Scale (dBFS)
+For a discrete frame of $N$ audio samples $x[0], x[1], \dots, x[N-1]$:
+$$\text{RMS} = \sqrt{\frac{1}{N} \sum_{i=0}^{N-1} x[i]^2}$$
+Normalized against 16-bit maximum integer amplitude ($32,768$):
+$$\text{Energy}_{\text{dBFS}} = 20 \log_{10}\left(\frac{\text{RMS} + \epsilon}{32768}\right)$$
+*Threshold*: If $\text{Energy}_{\text{dBFS}} \ge -42\text{ dBFS}$, acoustic energy qualifies as potential speech.
+
+### 3.2 Zero-Crossing Rate (ZCR) for Fricative Discrimination
+High energy alone can be triggered by low-frequency HVAC or background hums. Zero-Crossing Rate measures the frequency at which the signal sign changes:
+$$\text{ZCR} = \frac{1}{2(N-1)} \sum_{i=1}^{N-1} |\text{sgn}(x[i]) - \text{sgn}(x[i-1])|$$
+- **Low ZCR + High Energy**: Low-frequency mechanical noise (reject as non-speech).
+- **High ZCR + Moderate Energy**: Unvoiced fricatives like "s", "sh", "f", "th" (retain as critical human speech phonemes).
+
+### 3.3 Hangover Window (Clause Boundary Smoothing)
+Human speech contains natural micro-pauses ($150\text{--}400\text{ ms}$) between syllables and words. A naive VAD cuts off the audio stream mid-word.
+- **Hangover Counter**: When energy drops below threshold, VAD remains in `SPEECH_ACTIVE` state for **$700\text{ ms}$**.
+- If no new speech occurs within $700\text{ ms}$, the clause boundary is locked and sentence finalization triggers.
+
+---
+
+## 4. Flow Control & Backpressure: The Bounded Ring Buffer
+
+### The Problem
+If downstream database writes slow down or an ASR inference worker takes $150\text{ ms}$ to process a $100\text{ ms}$ chunk, an unconstrained in-memory queue will continuously grow ($\mathcal{O}(T)$ memory leak). Eventually, this causes out-of-memory (OOM) crashes and runaway transcript lag.
+
+### Staff Solution: Leaky Bucket Ring Buffer
+```mermaid
+flowchart LR
+    Ingress["Incoming 100ms Chunks"] --> Buffer{"Audio Ring Buffer\nCapacity: 50 chunks (5s)"}
+    Buffer -->|Depth < 50| Processing["VAD & ASR Processing"]
+    Buffer -->|Depth >= 50| Drop["Shed Oldest Non-Speech Chunk\n(Log Telemetry Drop)"]
+```
+1. **Bounded Ceiling**: Buffer maximum depth is hard-capped at 50 packets ($5.0\text{ seconds}$).
+2. **Latency Shedding**: If the queue fills up, the oldest audio packet is dropped. In live speech dictation, **stale audio is worthless**; catching up to the live speaker is paramount.
+3. **Telemetry Tracking**: Every dropped frame increments `totalFramesDropped`, which is exposed on `GET /api/metrics` for alerting when drop rate exceeds $0.5\%$.
+
+---
+
+## 5. Dual-Layer ASR Stabilization State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Listening: START_SESSION
+    Listening --> SpeechDetected: VAD Energy >= -42dB
+    SpeechDetected --> EmittingInterim: Accumulate Audio (~300ms)
+    EmittingInterim --> SpeechDetected: More speech arrives (Emit non-final hypothesis)
+    SpeechDetected --> Hangover: Energy < -42dB
+    Hangover --> SpeechDetected: Speech resumes before 700ms
+    Hangover --> Finalizing: Silence duration > 700ms
+    Finalizing --> Listening: Capitalize, Punctuate & Commit to DB
+    Listening --> [*]: STOP_SESSION
+```
+
+1. **Layer 1: Live Interim Hypotheses (Non-Final)**:
+   - High churn, sub-100ms emission.
+   - Visually rendered on client in italic cyan with dotted underline.
+   - Not written to durable database storage (ephemeral).
+2. **Layer 2: Stabilized Committed Segments (Final)**:
+   - Triggered by VAD pause ($>700\text{ ms}$) or Web Speech API `isFinal`.
+   - Automatic punctuation normalization (period vs question mark detection).
+   - Committed to SQLite WAL database with millisecond timestamps and confidence score ($0.95\text{--}0.99$).
+   - Replaces interim text seamlessly without UI jitter.
+
+---
+
+## 6. Distributed Scaling with Redis & Message Queues
+
+### Why Redis Streams + Pub/Sub?
+A single Node.js WebSocket gateway handles $\approx 10,000$ concurrent idle sockets, but streaming 16kHz binary audio creates significant I/O. In production:
+1. **Decoupled Architecture**: Gateway pods only handle WebSocket termination, chunking, and VAD. They push raw audio chunks directly to **Redis Streams** via `XADD voice:audio:{sessionId} MAXLEN ~ 1000 * timestamp {ts} chunk {base64}`.
+2. **Worker Pool (Consumer Groups)**: Dedicated GPU workers (Python / Triton Inference Server / C++ Whisper.cpp) join a consumer group (`XREADGROUP GROUP asr-workers`) to pull audio chunks, run batched tensor inference, and publish transcript results.
+3. **Horizontal Gateway Scaling**: Multiple gateway instances behind an Nginx or AWS ALB reverse proxy can participate in the same session. Redis Pub/Sub fans out `TRANSCRIPT_FINAL` events to any gateway holding an active viewer socket.
+
+---
+
+## 7. Production Database Schema (SQLite WAL & PostgreSQL)
 
 ```sql
 -- Dictation Sessions
 CREATE TABLE dictation_sessions (
-    id TEXT PRIMARY KEY,               -- K-sortable UUIDv7
-    title TEXT NOT NULL,               -- Auto-derived from first sentence or user-defined
+    id TEXT PRIMARY KEY,               -- UUIDv7 (Time-ordered, k-sortable)
+    title TEXT NOT NULL,               -- Auto-derived from first spoken sentence
     sample_rate INTEGER DEFAULT 16000,
     status TEXT CHECK(status IN ('RECORDING', 'PAUSED', 'COMPLETED')) NOT NULL,
     duration_ms INTEGER DEFAULT 0,
@@ -87,41 +191,56 @@ CREATE TABLE dictation_sessions (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- Transcript Segments (Punctuated Sentences with Timestamps)
+-- Transcript Segments
 CREATE TABLE transcript_segments (
     id TEXT PRIMARY KEY,               -- UUIDv7
     session_id TEXT NOT NULL REFERENCES dictation_sessions(id) ON DELETE CASCADE,
-    segment_index INTEGER NOT NULL,
+    segment_index INTEGER NOT NULL,    -- 0-indexed sequential counter
     text TEXT NOT NULL,
     is_final INTEGER DEFAULT 1,
-    start_time_ms INTEGER NOT NULL,
+    start_time_ms INTEGER NOT NULL,    -- Offset from session start
     end_time_ms INTEGER NOT NULL,
     confidence REAL DEFAULT 1.0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_segments_session ON transcript_segments (session_id, segment_index ASC);
+-- Compound Index for Sub-Millisecond Timeline Lookups
+CREATE INDEX idx_segments_session_order ON transcript_segments (session_id, segment_index ASC);
 ```
 
 ---
 
-## 4. Key System Design Interview Concepts
+## 8. Telemetry & Observability Matrix
 
-### 1. Voice Activity Detection (VAD) at the Edge vs. Server
-- **Why VAD matters**: 40–60% of natural audio streams consist of pauses, breathing, and background noise. Running continuous neural ASR on silence wastes server compute and produces phantom hallucinations.
-- **Our Implementation**:
-  - Calculate **Root Mean Square (RMS)** amplitude and **Zero Crossing Rate (ZCR)**:
-    $$\text{RMS} = \sqrt{\frac{1}{N} \sum_{i=1}^{N} x[i]^2}, \quad \text{Energy (dB)} = 20 \log_{10}(\text{RMS})$$
-  - If energy is above threshold (e.g. $-42\text{ dB}$), speech is active.
-  - A silence hangover counter (e.g. $700\text{ ms}$) prevents cutting off speakers between words.
+Monitored in real-time via `GET /api/metrics`:
 
-### 2. Interim vs. Final Text Stabilization
-- Human speech lacks explicit sentence delimiters.
-- Acoustic models change preceding words as trailing phonetic context arrives.
-- The server maintains a sliding window buffer. When VAD signals a phrase boundary (silence $> 700\text{ ms}$), the ASR engine stabilizes the segment, applies capitalization and punctuation, and emits `TRANSCRIPT_FINAL`.
+| Metric Name | Type | Target SLA | Description |
+| :--- | :--- | :--- | :--- |
+| `activeConnections` | Gauge | $< 10,000\text{/node}$ | Current active WebSocket connections |
+| `totalAudioDurationSeconds` | Counter | Monotonic | Aggregate audio seconds ingested |
+| `speechDutyCyclePercent` | Gauge | $35\%\text{--}65\%$ | Percentage of audio containing active speech vs background noise |
+| `totalFramesDropped` | Counter | $< 0.1\%$ | Audio frames dropped due to backpressure ring buffer saturation |
+| `totalSegmentsCommitted` | Counter | Monotonic | Punctuated sentences committed to durable persistence |
+| `memoryUsageMb.heapUsed` | Gauge | $< 512\text{ MB}$ | Node.js V8 heap memory footprint |
 
-### 3. Backpressure in Streaming ASR
-- If the ASR worker takes $120\text{ ms}$ to process a $100\text{ ms}$ audio chunk, the server buffer will continuously grow ($\mathcal{O}(T)$ memory leak).
-- **Solutions**:
-  - Asynchronous worker pool with queue depth threshold.
-  - WebSocket backpressure: monitoring `socket.bufferedAmount` and signaling client to temporarily adjust chunk windowing.
+---
+
+## 9. Production Runbook & Deployment
+
+### Quickstart with Docker Compose
+```bash
+# 1. Build and boot the entire stack (Redis + Server + Client)
+docker compose up -d
+
+# 2. Verify all containers are healthy
+docker compose ps
+
+# 3. Check live gateway health and Redis integration
+curl http://localhost:3001/health
+
+# 4. Query live production telemetry
+curl http://localhost:3001/api/metrics
+
+# 5. Run end-to-end automated test suite
+npm --prefix server run test:e2e
+```

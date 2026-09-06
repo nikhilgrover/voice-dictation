@@ -2,8 +2,11 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { ClientControlMessage, ServerMessage } from '../types/protocol.js';
 import { VoiceActivityDetector } from '../audio/vad.js';
 import { StreamingAsrEngine } from '../asr/StreamingAsrEngine.js';
+import { AudioRingBuffer } from '../audio/audioBuffer.js';
 import { sessionRepository } from '../repositories/sessionRepository.js';
 import { transcriptRepository } from '../repositories/transcriptRepository.js';
+import { redisService } from '../services/redisService.js';
+import { metricsService } from '../services/metricsService.js';
 
 interface ActiveStreamSession {
   sessionId: string;
@@ -13,12 +16,14 @@ interface ActiveStreamSession {
   startTime: number;
   vad: VoiceActivityDetector;
   asr: StreamingAsrEngine;
+  audioBuffer: AudioRingBuffer;
   segmentIndex: number;
   isPaused: boolean;
 }
 
 export function setupVoiceSocketHandler(wss: WebSocketServer): void {
   wss.on('connection', (ws: WebSocket) => {
+    metricsService.incrementConnections();
     console.log('[Voice Gateway] New client connected.');
     let session: ActiveStreamSession | null = null;
 
@@ -31,18 +36,29 @@ export function setupVoiceSocketHandler(wss: WebSocketServer): void {
           const pcmBuffer = data as Buffer;
           const currentTimestampMs = Date.now() - session.startTime;
 
+          // Push into Bounded Audio Ring Buffer (Leaky bucket for backpressure management)
+          const accepted = session.audioBuffer.push(pcmBuffer, currentTimestampMs);
+          if (!accepted) {
+            metricsService.recordFramesDropped();
+          }
+
           // 1. Process Voice Activity Detection (VAD)
           const vadResult = session.vad.processChunk(pcmBuffer, currentTimestampMs);
+          metricsService.recordAudioFrame(vadResult.isSpeech);
+
+          // Stream audio chunk to Redis Streams (for distributed inference worker pool)
+          redisService.pushAudioStreamChunk(session.sessionId, pcmBuffer, currentTimestampMs);
 
           // Emit live VAD energy status to client (for VU meter & visualizer)
-          sendJson(ws, {
+          const vadStatusMsg: ServerMessage = {
             type: 'VAD_STATUS',
             payload: {
               isSpeech: vadResult.isSpeech,
               energyDb: vadResult.energyDb,
               rms: vadResult.rms,
             },
-          });
+          };
+          sendJson(ws, vadStatusMsg);
 
           // 2. Feed audio into Streaming ASR ONLY if in simulation mode
           if (session.mode === 'simulation') {
@@ -54,14 +70,16 @@ export function setupVoiceSocketHandler(wss: WebSocketServer): void {
 
             // If interim text updated, stream to client immediately
             if (asrResult.interimText) {
-              sendJson(ws, {
+              const interimMsg: ServerMessage = {
                 type: 'TRANSCRIPT_INTERIM',
                 payload: {
                   sessionId: session.sessionId,
                   text: asrResult.interimText,
                   timestampMs: currentTimestampMs,
                 },
-              });
+              };
+              sendJson(ws, interimMsg);
+              redisService.publishSessionEvent(session.sessionId, interimMsg);
             }
 
             // If a phrase was finalized, commit to SQLite DB and emit final event
@@ -76,13 +94,17 @@ export function setupVoiceSocketHandler(wss: WebSocketServer): void {
                 confidence: finalSeg.confidence,
               });
 
-              sendJson(ws, {
+              metricsService.recordSegmentCommitted();
+
+              const finalMsg: ServerMessage = {
                 type: 'TRANSCRIPT_FINAL',
                 payload: {
                   sessionId: session.sessionId,
                   segment: saved,
                 },
-              });
+              };
+              sendJson(ws, finalMsg);
+              redisService.publishSessionEvent(session.sessionId, finalMsg);
             }
           }
         } else {
@@ -105,6 +127,7 @@ export function setupVoiceSocketHandler(wss: WebSocketServer): void {
     });
 
     ws.on('close', async () => {
+      metricsService.decrementConnections();
       if (session) {
         console.log(`[Voice Gateway] Socket closed. Concluding session: ${session.sessionId}`);
         await finalizeSession(session);
@@ -143,13 +166,15 @@ async function handleControlMessage(
         startTime: Date.now(),
         vad: new VoiceActivityDetector({ sampleRate }),
         asr: new StreamingAsrEngine(),
+        audioBuffer: new AudioRingBuffer(60),
         segmentIndex: 0,
         isPaused: false,
       };
 
       setSession(newSession);
+      metricsService.incrementSessions();
 
-      sendJson(ws, {
+      const sessionStartedMsg: ServerMessage = {
         type: 'SESSION_STARTED',
         payload: {
           sessionId: created.id,
@@ -157,7 +182,19 @@ async function handleControlMessage(
           title: created.title,
           startTime: created.createdAt,
         },
+      };
+
+      sendJson(ws, sessionStartedMsg);
+
+      // Async cache and distributed event fanout via Redis
+      redisService.cacheSessionState(created.id, {
+        sessionId: created.id,
+        title: created.title,
+        sampleRate,
+        mode,
+        createdAt: created.createdAt,
       });
+      redisService.publishSessionEvent(created.id, sessionStartedMsg);
       break;
     }
 
@@ -181,6 +218,8 @@ async function handleControlMessage(
         confidence,
       });
 
+      metricsService.recordSegmentCommitted();
+
       let updatedTitle: string | undefined;
       // Auto-update session title from first spoken segment if generic
       if (session.segmentIndex === 1 && (session.title.startsWith('Dictation -') || !session.title)) {
@@ -189,14 +228,17 @@ async function handleControlMessage(
         await sessionRepository.updateTitle(session.sessionId, updatedTitle);
       }
 
-      sendJson(ws, {
+      const finalMsg: ServerMessage = {
         type: 'TRANSCRIPT_FINAL',
         payload: {
           sessionId: session.sessionId,
           segment: saved,
           sessionTitle: updatedTitle,
         },
-      });
+      };
+
+      sendJson(ws, finalMsg);
+      redisService.publishSessionEvent(session.sessionId, finalMsg);
       break;
     }
 
