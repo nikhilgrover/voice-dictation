@@ -3,7 +3,7 @@ import type { TranscriptSegment, VadStatus } from '../types';
 type SessionStartedHandler = (payload: { sessionId: string; sampleRate: number; title: string; startTime: string }) => void;
 type VadStatusHandler = (status: VadStatus) => void;
 type InterimHandler = (payload: { sessionId: string; text: string; timestampMs: number }) => void;
-type FinalHandler = (payload: { sessionId: string; segment: TranscriptSegment }) => void;
+type FinalHandler = (payload: { sessionId: string; segment: TranscriptSegment; sessionTitle?: string }) => void;
 type SessionStateHandler = (payload: { sessionId: string; status: string; durationMs: number; totalSegments: number }) => void;
 
 export class DictationSocket {
@@ -78,10 +78,23 @@ export class DictationSocket {
     }
   }
 
-  public startSession(title?: string, sampleRate = 16000): void {
+  public startSession(title?: string, sampleRate = 16000, mode: 'native' | 'simulation' = 'native'): void {
     this.sendJson({
       type: 'START_SESSION',
-      payload: { title, sampleRate },
+      payload: { title, sampleRate, mode },
+    });
+  }
+
+  public commitSegment(
+    sessionId: string,
+    text: string,
+    startTimeMs?: number,
+    endTimeMs?: number,
+    confidence = 0.98
+  ): void {
+    this.sendJson({
+      type: 'COMMIT_SEGMENT',
+      payload: { sessionId, text, startTimeMs, endTimeMs, confidence },
     });
   }
 

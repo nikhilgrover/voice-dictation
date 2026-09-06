@@ -3,6 +3,7 @@ import type { DictationSession, TranscriptSegment, VadStatus } from './types';
 import { api } from './services/api';
 import { dictationSocket } from './services/dictationSocket';
 import { AudioRecorder } from './audio/audioRecorder';
+import { nativeSpeechRecognizer } from './audio/speechRecognition';
 import { Header } from './components/Header';
 import { SessionSidebar } from './components/SessionSidebar';
 import { DictationCanvas } from './components/DictationCanvas';
@@ -19,6 +20,8 @@ export const App: React.FC = () => {
 
   const audioRecorderRef = useRef<AudioRecorder>(new AudioRecorder());
   const timerRef = useRef<number | null>(null);
+  const sessionStartTimeRef = useRef<number>(0);
+  const currentSessionIdRef = useRef<string | null>(null);
 
   // 1. Initial Load: Fetch past sessions
   const refreshSessions = async () => {
@@ -42,6 +45,9 @@ export const App: React.FC = () => {
   // 2. Setup WebSocket Listeners
   useEffect(() => {
     const unbindStarted = dictationSocket.onSessionStarted((payload) => {
+      currentSessionIdRef.current = payload.sessionId;
+      sessionStartTimeRef.current = Date.now();
+
       setActiveSession({
         id: payload.sessionId,
         title: payload.title,
@@ -53,6 +59,29 @@ export const App: React.FC = () => {
       });
       setSegments([]);
       setInterimText('');
+
+      // Start on-device Neural Speech Recognition if supported
+      if (nativeSpeechRecognizer.isSupported()) {
+        nativeSpeechRecognizer.start({
+          onInterim: (text) => {
+            setInterimText(text);
+          },
+          onFinal: (text) => {
+            if (!text.trim() || !currentSessionIdRef.current) return;
+            const now = Date.now();
+            const endMs = now - (sessionStartTimeRef.current || now);
+            const startMs = Math.max(0, endMs - 2500);
+            dictationSocket.commitSegment(currentSessionIdRef.current, text, startMs, endMs);
+            setInterimText('');
+          },
+          onError: (err) => {
+            console.warn('[Native Speech Warning]', err);
+          },
+          onEnd: () => {
+            // Handled internally in NativeSpeechRecognizer
+          },
+        });
+      }
     });
 
     const unbindVad = dictationSocket.onVadStatus((status) => {
@@ -60,16 +89,25 @@ export const App: React.FC = () => {
     });
 
     const unbindInterim = dictationSocket.onInterim((payload) => {
+      // In simulation mode, backend emits interim
       setInterimText(payload.text);
     });
 
     const unbindFinal = dictationSocket.onFinal((payload) => {
       setSegments((prev) => [...prev, payload.segment]);
       setInterimText(''); // Clear interim hypothesis once stabilized
+      if (payload.sessionTitle) {
+        setActiveSession((prev) => (prev ? { ...prev, title: payload.sessionTitle! } : null));
+        setSessions((prev) =>
+          prev.map((s) => (s.id === payload.sessionId ? { ...s, title: payload.sessionTitle! } : s))
+        );
+      }
     });
 
     const unbindState = dictationSocket.onSessionState((payload) => {
       if (payload.status === 'COMPLETED') {
+        nativeSpeechRecognizer.stop();
+        currentSessionIdRef.current = null;
         setIsRecording(false);
         setIsPaused(false);
         setInterimText('');
@@ -83,6 +121,7 @@ export const App: React.FC = () => {
       unbindInterim();
       unbindFinal();
       unbindState();
+      nativeSpeechRecognizer.stop();
       dictationSocket.disconnect();
     };
   }, []);
@@ -111,9 +150,10 @@ export const App: React.FC = () => {
       setInterimText('');
       setSegments([]);
 
-      dictationSocket.startSession();
+      const mode = nativeSpeechRecognizer.isSupported() ? 'native' : 'simulation';
+      dictationSocket.startSession(undefined, 16000, mode);
 
-      // Start capturing 16kHz PCM audio
+      // Start capturing 16kHz PCM audio for backend VAD & waveform
       await audioRecorderRef.current.start((pcmChunk) => {
         dictationSocket.sendAudioChunk(pcmChunk);
       });
@@ -127,6 +167,7 @@ export const App: React.FC = () => {
   const handlePauseRecording = () => {
     if (!activeSession) return;
     setIsPaused(true);
+    nativeSpeechRecognizer.stop();
     dictationSocket.pauseSession(activeSession.id);
   };
 
@@ -134,12 +175,30 @@ export const App: React.FC = () => {
     if (!activeSession) return;
     setIsPaused(false);
     dictationSocket.resumeSession(activeSession.id);
+
+    if (nativeSpeechRecognizer.isSupported() && currentSessionIdRef.current) {
+      nativeSpeechRecognizer.start({
+        onInterim: (text) => setInterimText(text),
+        onFinal: (text) => {
+          if (!text.trim() || !currentSessionIdRef.current) return;
+          const now = Date.now();
+          const endMs = now - (sessionStartTimeRef.current || now);
+          const startMs = Math.max(0, endMs - 2500);
+          dictationSocket.commitSegment(currentSessionIdRef.current, text, startMs, endMs);
+          setInterimText('');
+        },
+        onError: (err) => console.warn('[Native Speech]', err),
+        onEnd: () => {},
+      });
+    }
   };
 
   const handleStopRecording = () => {
     if (!activeSession) return;
+    nativeSpeechRecognizer.stop();
     audioRecorderRef.current.stop();
     dictationSocket.stopSession(activeSession.id);
+    currentSessionIdRef.current = null;
     setIsRecording(false);
     setIsPaused(false);
   };

@@ -8,13 +8,15 @@ export type ClientControlMessageType =
   | 'START_SESSION'
   | 'PAUSE_SESSION'
   | 'RESUME_SESSION'
-  | 'STOP_SESSION';
+  | 'STOP_SESSION'
+  | 'COMMIT_SEGMENT';
 
 export interface StartSessionMessage {
   type: 'START_SESSION';
   payload?: {
     title?: string;
     sampleRate?: number; // Defaults to 16000
+    mode?: 'native' | 'simulation';
   };
 }
 
@@ -39,11 +41,23 @@ export interface StopSessionMessage {
   };
 }
 
+export interface CommitSegmentMessage {
+  type: 'COMMIT_SEGMENT';
+  payload: {
+    sessionId: string;
+    text: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    confidence?: number;
+  };
+}
+
 export type ClientControlMessage =
   | StartSessionMessage
   | PauseSessionMessage
   | ResumeSessionMessage
-  | StopSessionMessage;
+  | StopSessionMessage
+  | CommitSegmentMessage;
 
 // ============================
 // Server -> Client Protocol
@@ -92,6 +106,7 @@ export interface TranscriptFinalServerMessage {
   payload: {
     sessionId: string;
     segment: TranscriptSegment;
+    sessionTitle?: string;
   };
 }
 

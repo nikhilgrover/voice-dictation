@@ -43,7 +43,7 @@ async function runSimulation() {
   console.log('\n🎙️ Sending START_SESSION...');
   ws.send(JSON.stringify({
     type: 'START_SESSION',
-    payload: { title: 'System Design Interview Dictation', sampleRate: 16000 }
+    payload: { title: 'System Design Interview Dictation', sampleRate: 16000, mode: 'simulation' }
   }));
 
   await wait(300);

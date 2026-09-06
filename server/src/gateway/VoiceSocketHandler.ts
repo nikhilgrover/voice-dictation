@@ -7,6 +7,8 @@ import { transcriptRepository } from '../repositories/transcriptRepository.js';
 
 interface ActiveStreamSession {
   sessionId: string;
+  title: string;
+  mode: 'native' | 'simulation';
   sampleRate: number;
   startTime: number;
   vad: VoiceActivityDetector;
@@ -41,44 +43,46 @@ export function setupVoiceSocketHandler(wss: WebSocketServer): void {
             },
           });
 
-          // 2. Feed audio into Streaming ASR
-          const asrResult = await session.asr.processAudioChunk(
-            pcmBuffer,
-            vadResult.isSpeech,
-            currentTimestampMs
-          );
+          // 2. Feed audio into Streaming ASR ONLY if in simulation mode
+          if (session.mode === 'simulation') {
+            const asrResult = await session.asr.processAudioChunk(
+              pcmBuffer,
+              vadResult.isSpeech,
+              currentTimestampMs
+            );
 
-          // If interim text updated, stream to client immediately
-          if (asrResult.interimText) {
-            sendJson(ws, {
-              type: 'TRANSCRIPT_INTERIM',
-              payload: {
+            // If interim text updated, stream to client immediately
+            if (asrResult.interimText) {
+              sendJson(ws, {
+                type: 'TRANSCRIPT_INTERIM',
+                payload: {
+                  sessionId: session.sessionId,
+                  text: asrResult.interimText,
+                  timestampMs: currentTimestampMs,
+                },
+              });
+            }
+
+            // If a phrase was finalized, commit to SQLite DB and emit final event
+            if (asrResult.finalSegment) {
+              const finalSeg = asrResult.finalSegment;
+              const saved = await transcriptRepository.createSegment({
                 sessionId: session.sessionId,
-                text: asrResult.interimText,
-                timestampMs: currentTimestampMs,
-              },
-            });
-          }
+                segmentIndex: session.segmentIndex++,
+                text: finalSeg.text,
+                startTimeMs: finalSeg.startMs,
+                endTimeMs: finalSeg.endMs,
+                confidence: finalSeg.confidence,
+              });
 
-          // If a phrase was finalized, commit to SQLite DB and emit final event
-          if (asrResult.finalSegment) {
-            const finalSeg = asrResult.finalSegment;
-            const saved = await transcriptRepository.createSegment({
-              sessionId: session.sessionId,
-              segmentIndex: session.segmentIndex++,
-              text: finalSeg.text,
-              startTimeMs: finalSeg.startMs,
-              endTimeMs: finalSeg.endMs,
-              confidence: finalSeg.confidence,
-            });
-
-            sendJson(ws, {
-              type: 'TRANSCRIPT_FINAL',
-              payload: {
-                sessionId: session.sessionId,
-                segment: saved,
-              },
-            });
+              sendJson(ws, {
+                type: 'TRANSCRIPT_FINAL',
+                payload: {
+                  sessionId: session.sessionId,
+                  segment: saved,
+                },
+              });
+            }
           }
         } else {
           // Text frame: JSON Control message (START, PAUSE, RESUME, STOP)
@@ -123,6 +127,7 @@ async function handleControlMessage(
     case 'START_SESSION': {
       const sampleRate = msg.payload?.sampleRate || 16000;
       const title = msg.payload?.title;
+      const mode = msg.payload?.mode || 'native';
 
       const created = await sessionRepository.createSession({
         title,
@@ -131,6 +136,8 @@ async function handleControlMessage(
 
       const newSession: ActiveStreamSession = {
         sessionId: created.id,
+        title: created.title,
+        mode,
         sampleRate,
         startTime: Date.now(),
         vad: new VoiceActivityDetector({ sampleRate }),
@@ -148,6 +155,45 @@ async function handleControlMessage(
           sampleRate,
           title: created.title,
           startTime: created.createdAt,
+        },
+      });
+      break;
+    }
+
+    case 'COMMIT_SEGMENT': {
+      const session = getSession();
+      if (!session) return;
+
+      const text = msg.payload.text?.trim();
+      if (!text) return;
+
+      const startTimeMs = msg.payload.startTimeMs ?? Math.max(0, Date.now() - session.startTime - 2000);
+      const endTimeMs = msg.payload.endTimeMs ?? (Date.now() - session.startTime);
+      const confidence = msg.payload.confidence ?? 0.98;
+
+      const saved = await transcriptRepository.createSegment({
+        sessionId: session.sessionId,
+        segmentIndex: session.segmentIndex++,
+        text,
+        startTimeMs,
+        endTimeMs,
+        confidence,
+      });
+
+      let updatedTitle: string | undefined;
+      // Auto-update session title from first spoken segment if generic
+      if (session.segmentIndex === 1 && (session.title.startsWith('Dictation -') || !session.title)) {
+        updatedTitle = text.length > 35 ? text.slice(0, 35) + '...' : text;
+        session.title = updatedTitle;
+        await sessionRepository.updateTitle(session.sessionId, updatedTitle);
+      }
+
+      sendJson(ws, {
+        type: 'TRANSCRIPT_FINAL',
+        payload: {
+          sessionId: session.sessionId,
+          segment: saved,
+          sessionTitle: updatedTitle,
         },
       });
       break;
@@ -217,17 +263,19 @@ async function handleControlMessage(
 async function finalizeSession(session: ActiveStreamSession): Promise<number> {
   const currentTimestampMs = Date.now() - session.startTime;
 
-  // Flush any remaining active phrase in ASR
-  const remaining = await session.asr.flush(currentTimestampMs);
-  if (remaining) {
-    await transcriptRepository.createSegment({
-      sessionId: session.sessionId,
-      segmentIndex: session.segmentIndex++,
-      text: remaining.text,
-      startTimeMs: remaining.startMs,
-      endTimeMs: remaining.endMs,
-      confidence: remaining.confidence,
-    });
+  // Flush any remaining active phrase in ASR (only in simulation mode)
+  if (session.mode === 'simulation') {
+    const remaining = await session.asr.flush(currentTimestampMs);
+    if (remaining) {
+      await transcriptRepository.createSegment({
+        sessionId: session.sessionId,
+        segmentIndex: session.segmentIndex++,
+        text: remaining.text,
+        startTimeMs: remaining.startMs,
+        endTimeMs: remaining.endMs,
+        confidence: remaining.confidence,
+      });
+    }
   }
 
   await sessionRepository.updateStatus(session.sessionId, 'COMPLETED', currentTimestampMs);
